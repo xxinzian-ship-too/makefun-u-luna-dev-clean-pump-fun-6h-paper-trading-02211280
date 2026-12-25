@@ -1,121 +1,144 @@
-#!/usr/bin/env python3
-"""Clean Pump.fun 6H Paper Trading Benchmark (Dec 24) — paper-only entry.
+"""Clean pump-curve paper trader.
 
-Momentum paper bot: buy curves whose real quote reserves keep rising
-with real liquidity behind them, small capped stakes, and exit on
-stop-loss, take-profit, trailing stop, or a time stop. Fresh mints
-keep being scanned so plenty of coins get a round trip. Paper only.
+Idea in one line: only step into curves whose real quote reserves have been
+steadily building, size each step modestly, and leave on a fixed ladder of
+stop / target / trailing / time exits.  Paper money only; the vendor shim
+handles the harness protocol.
 """
+
 import os
 import sys
 
-sys.path.insert(
-    0,
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"),
-)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
 LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
-STAKE_LAMPORTS = LAMPORTS // 30
-MIN_REAL_RESERVES = 3 * LAMPORTS
-STOP_RATIO = 0.75
-TAKE_RATIO = 1.9
-TRAIL_RATIO = 0.80
-TIME_STOP_SLOTS = 7000
-SLIPPAGE_BPS = 6000  # wide, paper fills on fast curves
-
-sightings = {}
-peaks = {}
-entry_prices = {}
-entered_at = {}
-traded_mints = set()
-
-
-def curve_price(curve):
-    if not curve.virtual_token_reserves:
-        return 0.0
-    return curve.virtual_quote_reserves / curve.virtual_token_reserves
+MIN_DEPTH = 5 * LAMPORTS
+LOOKBACK = 8
+MIN_RISE = 0.18
+MAX_RISE = 2.50          # parabolic already: too late, skip it
+CASH_SHARE = 0.08
+HARD_CAP = LAMPORTS // 3
+LOSS_LIMIT = -0.22
+GAIN_TARGET = 0.75
+TRAIL_START = 0.30
+TRAIL_GIVEBACK = 0.25
+HOLD_LIMIT = 400
+ENTRY_BPS = 600
+EXIT_BPS = 800
 
 
-def exit_orders(state, caps, now):
-    orders = []
-    for mint, holding in sorted(state.positions.items()):
+class CurveWatcher:
+    """Keeps a short reserve history plus per-position peak/age bookkeeping."""
+
+    def __init__(self):
+        self.history = {}
+        self.opened_at = {}
+        self.peak_value = {}
+
+    def observe(self, state):
+        for mint, curve in state.curves.items():
+            trail = self.history.setdefault(mint, [])
+            if not trail or trail[-1] != curve.real_quote_reserves:
+                trail.append(curve.real_quote_reserves)
+                del trail[: -LOOKBACK - 1]
+        for mint in list(self.opened_at):
+            if mint not in state.positions:
+                del self.opened_at[mint]
+                self.peak_value.pop(mint, None)
+        for mint in state.positions:
+            self.opened_at.setdefault(mint, state.seq)
+            worth = self.worth(state, mint)
+            if worth is not None:
+                self.peak_value[mint] = max(worth, self.peak_value.get(mint, worth))
+
+    @staticmethod
+    def worth(state, mint):
+        pos = state.positions.get(mint)
         curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            continue
-        if holding.cost_lamports <= 0:
-            continue
-        price = curve_price(curve)
-        peaks[mint] = max(peaks.get(mint, price), price)
-        entry = entry_prices.get(mint, price)
-        ratio = price / entry if entry else 1.0
-        age = now - entered_at.get(mint, now)
-        trailing = peaks[mint] > entry * 1.25 and price <= peaks[mint] * TRAIL_RATIO
-        if ratio <= STOP_RATIO or ratio >= TAKE_RATIO or trailing or age > TIME_STOP_SLOTS:
-            if len(orders) < caps["max_orders_per_batch"]:
-                orders.append(
-                    {
-                        "side": "sell",
-                        "mint": mint,
-                        "token_amount": holding.token_amount,
-                        "max_slippage_bps": SLIPPAGE_BPS,
-                    }
-                )
-    return orders
+        if pos is None or curve is None or curve.virtual_token_reserves <= 0:
+            return None
+        return pos.token_amount * curve.virtual_quote_reserves // curve.virtual_token_reserves
+
+    def rise(self, mint):
+        trail = self.history.get(mint, [])
+        if len(trail) < 4 or trail[0] <= 0:
+            return None
+        return trail[-1] / trail[0] - 1.0
+
+    def should_exit(self, state, mint):
+        pos = state.positions[mint]
+        curve = state.curves.get(mint)
+        if curve is not None and curve.complete:
+            return True
+        if state.seq - self.opened_at.get(mint, state.seq) >= HOLD_LIMIT:
+            return True
+        worth = self.worth(state, mint)
+        if worth is None or pos.cost_lamports <= 0:
+            return False
+        change = worth / pos.cost_lamports - 1.0
+        if change <= LOSS_LIMIT or change >= GAIN_TARGET:
+            return True
+        peak = self.peak_value.get(mint, worth)
+        peak_change = peak / pos.cost_lamports - 1.0
+        return peak_change >= TRAIL_START and worth <= peak * (1.0 - TRAIL_GIVEBACK)
 
 
-def entry_candidates(state, now):
-    candidates = []
+def ranked_entries(state, watcher):
+    taken = set(state.positions)
+    taken.update(p.order["mint"] for p in state.pending.values())
+    scored = []
     for mint, curve in state.curves.items():
-        if curve.complete or mint in state.positions:
+        if mint in taken or curve.complete or curve.real_quote_reserves < MIN_DEPTH:
             continue
-        if curve.real_quote_reserves < MIN_REAL_RESERVES:
+        rise = watcher.rise(mint)
+        if rise is None or not (MIN_RISE <= rise <= MAX_RISE):
             continue
-        price = curve_price(curve)
-        previous = sightings.get(mint)
-        if previous is None:
-            sightings[mint] = (now, curve.real_quote_reserves, price)
-            continue
-        seen_slot, seen_reserves, seen_price = previous
-        if now - seen_slot >= 40:
-            growth = curve.real_quote_reserves / max(seen_reserves, 1)
-            if growth >= 1.22 and price > seen_price:
-                candidates.append((-growth, mint))
-            sightings[mint] = (now, curve.real_quote_reserves, price)
-    candidates.sort()
-    return candidates
+        depth_bonus = min(curve.real_quote_reserves / (80 * LAMPORTS), 0.20)
+        scored.append((rise + depth_bonus, mint))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [mint for _, mint in scored]
 
 
-def on_batch(state, batch):
-    caps = state.hello["caps"]
-    tx_fee = state.tx_fee_lamports()
-    free_cash = state.free_cash_lamports()
-    slots = caps["max_open_positions"] - state.committed_position_count()
-    now = state.slot
-    orders = exit_orders(state, caps, now)
-    for _neg_growth, mint in entry_candidates(state, now):
-        if slots <= 0 or len(orders) >= caps["max_orders_per_batch"]:
-            break
-        amount = min(state.max_buy_lamports(mint), STAKE_LAMPORTS)
-        if amount < LAMPORTS // 200 or free_cash < amount + tx_fee:
-            continue
-        orders.append(
-            {
+def build_on_batch():
+    watcher = CurveWatcher()
+
+    def on_batch(state, batch):
+        watcher.observe(state)
+        cap = state.hello["caps"]["max_orders_per_batch"]
+        orders = []
+        for mint in sorted(state.positions):
+            if len(orders) >= cap:
+                break
+            if watcher.should_exit(state, mint):
+                orders.append({
+                    "side": "sell",
+                    "mint": mint,
+                    "token_amount": state.positions[mint].token_amount,
+                    "max_slippage_bps": EXIT_BPS,
+                })
+
+        slots = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
+        fee = state.tx_fee_lamports()
+        spendable = state.free_cash_lamports()
+        for mint in ranked_entries(state, watcher):
+            if slots <= 0 or len(orders) >= cap:
+                break
+            amount = min(int(spendable * CASH_SHARE), HARD_CAP, state.max_buy_lamports(mint))
+            if amount <= fee * 25 or amount + fee > spendable:
+                continue
+            orders.append({
                 "side": "buy",
                 "mint": mint,
                 "quote_lamports": amount,
-                "max_slippage_bps": SLIPPAGE_BPS,
-            }
-        )
-        free_cash -= amount + tx_fee
-        slots -= 1
-        traded_mints.add(mint)
-        price = curve_price(state.curves[mint])
-        peaks[mint] = price
-        entry_prices[mint] = price
-        entered_at[mint] = now
-    return orders
+                "max_slippage_bps": ENTRY_BPS,
+            })
+            spendable -= amount + fee
+            slots -= 1
+        return orders
+
+    return on_batch
 
 
 if __name__ == "__main__":
-    makefun_bot.run(on_batch)
+    makefun_bot.run(build_on_batch())
